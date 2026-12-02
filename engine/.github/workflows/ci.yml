@@ -1,0 +1,224 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_TOOLCHAIN: 1.98.1
+  EMSCRIPTEN_VERSION: 6.0.1
+
+jobs:
+  quality:
+    name: Quality and portable tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libasound2-dev \
+            libudev-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxrandr-dev \
+            pkg-config
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" \
+            --profile minimal \
+            --component rustfmt \
+            --component clippy
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-quality-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-quality-${{ runner.os }}-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Test browser saves and localization
+        run: node --test web/tests/*.test.js
+
+      - name: Test external desktop resources and packaging
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*release*.py'
+          python3 -m unittest discover -s scripts -p 'test_runtime_native_assets.py'
+          cargo test --locked -p stella-app desktop_launch::tests
+
+      - name: Run strict Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Compile every test target
+        run: cargo test --workspace --locked --no-run
+
+      # The complete local suite also checks the legally supplied Purple.app
+      # resources under runtime/data. Those proprietary files are not
+      # stored in GitHub, so CI runs the portable crates and the most important
+      # synthetic Lua/physics regressions instead.
+      - name: Run portable crate tests
+        run: cargo test --locked -p stella-assets -p stella-core
+
+      - name: Run browser Rust regressions
+        run: cargo test --locked -p stella-web
+
+      - name: Run native body binding regressions
+        run: "cargo test --locked -p stella-script --lib tests::body_bindings::"
+
+      - name: Run collision lifetime regressions
+        run: >-
+          cargo test --locked -p stella-script --lib
+          tests::collision_callbacks:: -- --skip shipped
+
+      - name: Run contact solver regressions
+        run: "cargo test --locked -p stella-script --lib tests::contact_solver::"
+
+      - name: Run asynchronous platform service regressions
+        run: >-
+          cargo test --locked -p stella-script --lib
+          asynchronous_platform_service
+
+      - name: Run native score protocol regressions
+        run: >-
+          cargo test --locked -p stella-script --lib
+          game_lua::platform_services::social::game_client::protocol::tests::
+
+      - name: Run native score and leaderboard service regressions
+        run: >-
+          cargo test --locked -p stella-script --lib
+          tests::platform_services::social_game::
+
+      - name: Run native social progress service regressions
+        run: >-
+          cargo test --locked -p stella-script --lib
+          tests::platform_services::social_progress::
+
+  platform-check:
+    name: Check ${{ matrix.label }}
+    needs: quality
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS ARM64
+            runner: macos-14
+            target: aarch64-apple-darwin
+          - label: Windows x86_64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - label: Windows ARM64
+            runner: windows-11-vs2026-arm
+            target: aarch64-pc-windows-msvc
+          - label: Linux x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - label: Linux ARM64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libasound2-dev \
+            libudev-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxrandr-dev \
+            pkg-config
+
+      - name: Install Rust target
+        run: |
+          rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal --component clippy
+          rustup target add ${{ matrix.target }} --toolchain ${{ env.RUST_TOOLCHAIN }}
+          rustup default ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-check-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-check-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+
+      - name: Run strict Clippy for target
+        env:
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows-msvc') && '-C target-feature=+crt-static' || '' }}
+        run: cargo clippy --workspace --all-targets --all-features --locked --target ${{ matrix.target }} -- -D warnings
+
+  web-check:
+    name: Check WebAssembly
+    needs: quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Install Rust target
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustup target add wasm32-unknown-emscripten --toolchain "$RUST_TOOLCHAIN"
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-check-web-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-check-web-${{ runner.os }}-
+
+      - name: Install Emscripten
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install "$EMSCRIPTEN_VERSION"
+          "$RUNNER_TEMP/emsdk/emsdk" activate "$EMSCRIPTEN_VERSION"
+
+      - name: Run strict Clippy for target
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          cargo clippy -p stella-web --all-targets --all-features --locked --target wasm32-unknown-emscripten -- -D warnings

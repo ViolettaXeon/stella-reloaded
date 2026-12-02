@@ -1,0 +1,18 @@
+[package]
+name = "stella-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aes.workspace = true
+cbc.workspace = true
+image = { workspace = true, features = ["webp", "jpeg", "bmp", "tga"] }
+png.workspace = true
+sevenz-rust2.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
